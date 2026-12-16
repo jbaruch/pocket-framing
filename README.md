@@ -17,3 +17,7 @@ The preset is stored in `~/Library/Application Support/Pocket Framing/framing.js
 With the Xcode Command Line Tools and Homebrew libusb installed, run `./install.sh`. It builds the app, installs it at `~/Applications/Pocket Framing.app`, and registers the per-user launch agent. Run `./build.sh` for a local build only.
 
 The app uses libusb 1.0 under LGPL-2.1-or-later. The build script links the local Homebrew static library. The project uses the standard UVC Camera Terminal absolute pan/tilt and absolute zoom controls.
+
+## License
+
+Pocket Framing is available under the [MIT License](LICENSE).
