@@ -1,8 +1,9 @@
 #import "Camera.h"
+#import <IOKit/IOKitLib.h>
 #import <libusb.h>
 #import <math.h>
+#import <os/log.h>
 
-static libusb_context *usb;
 static const uint16_t vendor = 0x2ca3, product = 0x0023;
 static const uint8_t zoomSelector = 0x0b, poseSelector = 0x0d;
 
@@ -12,8 +13,14 @@ static BOOL Fail(NSError **error, NSString *message) {
     return NO;
 }
 
-static libusb_device *FindDevice(uint64_t wanted) {
-    if (!usb && libusb_init(&usb) != 0) return NULL;
+static os_log_t Log(void) {
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ log = os_log_create("local.pocket-framing", "camera"); });
+    return log;
+}
+
+static libusb_device *FindDevice(libusb_context *usb, uint64_t wanted) {
     libusb_device **devices;
     ssize_t count = libusb_get_device_list(usb, &devices);
     if (count < 0) return NULL;
@@ -21,7 +28,7 @@ static libusb_device *FindDevice(uint64_t wanted) {
     for (ssize_t i = 0; i < count; i++) {
         struct libusb_device_descriptor d;
         if (libusb_get_device_descriptor(devices[i], &d) || d.idVendor != vendor || d.idProduct != product) continue;
-        if (wanted && libusb_get_session_data(devices[i]) != wanted) continue;
+        if (libusb_get_session_data(devices[i]) != wanted) continue;
         if (found) { libusb_unref_device(found); found = NULL; break; }
         found = libusb_ref_device(devices[i]);
     }
@@ -30,11 +37,23 @@ static libusb_device *FindDevice(uint64_t wanted) {
 }
 
 uint64_t PocketSession(void) {
-    libusb_device *device = FindDevice(0);
-    if (!device) return 0;
-    uint64_t session = libusb_get_session_data(device);
-    libusb_unref_device(device);
-    return session;
+    NSMutableDictionary *match = CFBridgingRelease(IOServiceMatching("IOUSBHostDevice"));
+    match[@"idVendor"] = @(vendor); match[@"idProduct"] = @(product);
+    io_iterator_t found;
+    kern_return_t result = IOServiceGetMatchingServices(kIOMainPortDefault, (CFDictionaryRef)CFBridgingRetain(match), &found);
+    if (result != KERN_SUCCESS) {
+        os_log_error(Log(), "I/O Registry lookup failed: 0x%x", result);
+        return 0;
+    }
+    uint64_t session = 0;
+    int count = 0;
+    for (io_service_t device; (device = IOIteratorNext(found)); IOObjectRelease(device)) {
+        NSNumber *value = CFBridgingRelease(IORegistryEntryCreateCFProperty(device, CFSTR("sessionID"), kCFAllocatorDefault, 0));
+        session = value.unsignedLongLongValue;
+        ++count;
+    }
+    IOObjectRelease(found);
+    return count == 1 ? session : 0;
 }
 
 typedef struct { libusb_device_handle *handle; uint16_t index; } Terminal;
@@ -75,8 +94,13 @@ static BOOL OpenTerminal(libusb_device *device, Terminal *terminal, NSString **n
 static BOOL Transfer(Terminal t, uint8_t request, uint8_t selector, void *bytes, uint16_t length, NSError **error) {
     int result = libusb_control_transfer(t.handle, request == 1 ? 0x21 : 0xa1, request,
         (uint16_t)selector << 8, t.index, bytes, length, 900);
-    if (result == length) return YES;
+    if (result == length) {
+        if (request == 1) os_log(Log(), "wrote %{public}s", selector == poseSelector ? "pan/tilt" : "zoom");
+        return YES;
+    }
     NSString *reason = result < 0 ? @(libusb_error_name(result)) : @"incomplete response";
+    os_log_error(Log(), "request 0x%02x on %{public}s failed: %{public}@", request,
+                 selector == poseSelector ? "pan/tilt" : "zoom", reason);
     return Fail(error, [NSString stringWithFormat:@"USB %@ (%@): %@.", request == 1 ? @"write" : @"read",
                         selector == poseSelector ? @"pan/tilt" : @"zoom", reason]);
 }
@@ -108,8 +132,12 @@ BOOL ValidFraming(id s) {
 }
 
 static NSDictionary *UseCamera(uint64_t session, NSDictionary *saved, NSError **error) {
-    libusb_device *device = session ? FindDevice(session) : NULL;
-    if (!device) { Fail(error, @"The Pocket 4P disconnected."); return nil; }
+    // A live libusb context opens every device as it attaches, which would put us on the camera's control
+    // pipe while macOS is still configuring it. Keep the context only for the length of one operation.
+    libusb_context *usb;
+    if (libusb_init(&usb)) { Fail(error, @"USB access is unavailable."); return nil; }
+    libusb_device *device = session ? FindDevice(usb, session) : NULL;
+    if (!device) { libusb_exit(usb); Fail(error, @"The Pocket 4P disconnected."); return nil; }
     Terminal t = {0};
     NSString *name = nil;
     NSDictionary *result = nil;
@@ -140,6 +168,7 @@ static NSDictionary *UseCamera(uint64_t session, NSDictionary *saved, NSError **
 done:
     if (t.handle) libusb_close(t.handle);
     libusb_unref_device(device);
+    libusb_exit(usb);
     return result;
 }
 

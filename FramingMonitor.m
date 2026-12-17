@@ -1,5 +1,9 @@
 #import "FramingMonitor.h"
 #import "Camera.h"
+#import <os/log.h>
+
+// macOS spends about two seconds configuring the camera after it attaches. Leave it alone well past that.
+static const double settleDelay = 10.0;
 
 typedef NS_ENUM(NSInteger, RestorePhase) { Idle, Waiting, Verifying };
 
@@ -7,6 +11,7 @@ typedef NS_ENUM(NSInteger, RestorePhase) { Idle, Waiting, Verifying };
     NSURL *_url;
     void (^_update)(NSString *, NSDictionary *, uint64_t, BOOL);
     dispatch_queue_t _queue;
+    os_log_t _log;
     dispatch_source_t _timer;
     NSDictionary *_saved;
     NSString *_status;
@@ -21,11 +26,13 @@ typedef NS_ENUM(NSInteger, RestorePhase) { Idle, Waiting, Verifying };
         _url=url;
         _update=[update copy];
         _queue=dispatch_queue_create("local.pocket-framing.camera", DISPATCH_QUEUE_SERIAL);
+        _log=os_log_create("local.pocket-framing", "monitor");
     }
     return self;
 }
 - (void)show:(NSString *)message {
     _status=message;
+    os_log(_log, "%{public}@", message);
     NSDictionary *saved=_saved;
     uint64_t session=_session;
     BOOL busy=_phase!=Idle;
@@ -57,11 +64,12 @@ typedef NS_ENUM(NSInteger, RestorePhase) { Idle, Waiting, Verifying };
 - (void)tick {
     uint64_t session=PocketSession();
     if (session!=_session || !_status) {
+        os_log(_log, "camera session %llu -> %llu", _session, session);
         _session=session; _phase=Idle;
         if (!session) [self show:@"Waiting for a Pocket 4P in USB Webcam mode."];
         else if (_invalidFile) [self show:@"Your saved framing could not be read. Save it again to replace it."];
         else if (!_saved) [self show:@"Connected. Set up the shot on your camera, then save it here."];
-        else [self beginRestoreAfter:2.0];
+        else [self beginRestoreAfter:settleDelay];
         return;
     }
     double now=NSProcessInfo.processInfo.systemUptime;
